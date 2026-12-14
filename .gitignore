@@ -10,3 +10,4 @@ results/tune_cache/
 data_bay/
 results/bay/*.npz
 results/seeds/**/*.npz
+data_live/

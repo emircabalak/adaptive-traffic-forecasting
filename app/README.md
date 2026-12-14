@@ -41,7 +41,7 @@ Reads only `results/*.csv` (no torch, no dataset), except the Live replay page, 
 | **Detector** | Inspect detection rate, delay, false alarms per day, recovery time and update cost per method on the test replay. Browse every detector configuration tried on validation, colour them by detector, signal or aggregation, and list the best ones under a chosen false-alarm limit. |
 | **Tuning** | Filter all tuning runs by blockage length, limit compliance and text. See gain against normal-period cost, progress through the experiments, and a table of runs that can be downloaded as CSV. |
 | **Incidents** | View example forecasts around incidents (best and typical cases) and browse the incident schedule for each seed and blockage length with start and end times. |
-| **Live replay** | Replay a test-period day step by step with the trained model: a synthetic blockage (two ready examples or one you place), a real slowdown from the data, or normal traffic. Watch the static model, the node adapter and EWMA forecast live, with detector alarms and running errors. Unlike the other pages this one runs the model, so it needs the METR-LA data files and PyTorch. |
+| **Live replay** | Replay a METR-LA test-period day step by step with the trained model: a synthetic blockage (two ready examples or one you place), a real slowdown from the data, or normal traffic. Watch the static model, the node adapter and EWMA forecast live, with detector alarms and running errors. It can also replay recent Bay Area traffic with the PEMS-BAY model (see below). Unlike the other pages this one runs the model, so it needs the data files and PyTorch. |
 
 ### Layout
 
@@ -54,3 +54,15 @@ app/
 .streamlit/config.toml light theme
 tests/                 calculation tests and page smoke tests
 ```
+
+## Recent Bay Area traffic on the Live replay page
+
+`scripts/collect_pems.py` saves the public Caltrans PeMS District 4 feed (one snapshot every
+5 minutes) to `data_live/raw/`. The server keeps only about 35 minutes, so history builds up while
+the collector runs. Start it with `powershell -ExecutionPolicy Bypass -File scripts\start_collector.ps1`
+(safe to run twice; after a shutdown run it again, gaps stay missing and are masked). About a day of
+data is needed before the drift detector has a full warm-up.
+
+The page then uses the PEMS-BAY checkpoint (`checkpoints/bay_exp1_best_*.pth`), its adjacency in
+`data_bay/sensor_graph/`, `results/bay/profile.npz` and `results/bay/scaler.json`. All METR-LA settings
+are kept, as in `scripts/bay_check.py`. Stations from 2017 that no longer report are read as missing.

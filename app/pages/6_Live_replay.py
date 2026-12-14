@@ -1,7 +1,8 @@
-"""Live replay: the frozen model and two online methods, run step by step on one test-period day.
+"""Live replay: the frozen model and two online methods, run step by step, either on the METR-LA
+test period or on recent Bay Area traffic saved from the PeMS feed by scripts/collect_pems.py.
 
-Unlike the other pages this one runs the model. It needs the METR-LA data files and PyTorch,
-so it only works on a machine where the experiments themselves run.
+Unlike the other pages this one runs the model. It needs the data files and PyTorch, so it only
+works on a machine where the experiments themselves run.
 """
 import json
 import sys
@@ -22,13 +23,20 @@ from dash_lib.ui import setup_page  # noqa: E402
 setup_page("Live replay")
 st.title("Live replay")
 st.markdown(
-    "The test period is replayed 5 minutes at a time, as if it were live. At every step the frozen "
+    "The data is replayed 5 minutes at a time, as if it were live. At every step the frozen "
     "Graph WaveNet forecasts the next hour, and each online method corrects that forecast using only "
     "what it has seen so far. A forecast is compared with the real speed only once its time has come."
 )
 
-NEEDED = [ROOT / "data" / "metr-la.h5", ROOT / "data" / "METR-LA" / "train.npz",
-          ROOT / "results" / "detector.json", ROOT / "results" / "residual_stats.npz"]
+LIVE = "Bay Area, recent days (PeMS feed)"
+source = st.sidebar.radio("Data", ["METR-LA test period (2012)", LIVE])
+BAY_ADJ = ROOT / "data_bay" / "sensor_graph" / "adj_mx_bay.pkl"
+if source == LIVE:
+    NEEDED = [BAY_ADJ, ROOT / "results" / "bay" / "profile.npz", ROOT / "results" / "bay" / "scaler.json",
+              ROOT / "results" / "detector.json", ROOT / "data_live" / "raw"]
+else:
+    NEEDED = [ROOT / "data" / "metr-la.h5", ROOT / "data" / "METR-LA" / "train.npz",
+              ROOT / "results" / "detector.json", ROOT / "results" / "residual_stats.npz"]
 missing = [str(p.relative_to(ROOT)) for p in NEEDED if not p.exists()]
 try:
     import torch  # noqa: F401
@@ -67,23 +75,43 @@ REAL_EVENT = dict(sensor="717462", start="2012-06-18 12:30", end="2012-06-18 19:
 
 
 @st.cache_resource(show_spinner="Loading the data and the trained model...")
-def load():
+def load(source):
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-    ckpt = sorted((ROOT / "checkpoints").glob("metr_exp1_best_*.pth"))[-1]
-    df = data.load_speed_df()
-    _, adj = data.load_adj()
     cfgs = {}
     for f in ("test_variants.jsonl", "test_variants_ewma.jsonl"):
         for line in (ROOT / "results" / f).read_text(encoding="utf-8").splitlines():
             if line.strip() and not line.startswith("#"):
                 c = json.loads(line)
                 cfgs[c["name"]] = c
-    return dict(dev=dev, model=gwn.build(dev, ckpt), df=df, speed=df.values, tod=replay.time_of_day(df.index),
-                scaler=data.official_scaler(), nbrs=incidents.neighbours(adj), det=detector_config(),
-                cfgs=cfgs, test_start=data.test_start(len(df)))
+    det = detector_config()
+    if source != LIVE:
+        ckpt = sorted((ROOT / "checkpoints").glob("metr_exp1_best_*.pth"))[-1]
+        _, adj = data.load_adj()
+        return dict(dev=dev, model=gwn.build(dev, ckpt), scaler=data.official_scaler(),
+                    nbrs=incidents.neighbours(adj), det=det, cfgs=cfgs)
+    # PEMS-BAY model with the METR-LA settings, as in scripts/bay_check.py. Its error profile is
+    # stored shifted by the 12 steps PEMS-BAY lost to DST; roll it back to wall-clock slots.
+    ckpt = sorted((ROOT / "checkpoints").glob("bay_exp1_best_*.pth"))[-1]
+    ids, adj = data.load_adj(BAY_ADJ)
+    z = np.load(ROOT / "results" / "bay" / "profile.npz")
+    det.update(norm=(np.roll(z["mu"], 12, 0), np.roll(z["sd"], 12, 0)), nbrs=drift.neighbour_index(adj))
+    sc = json.loads((ROOT / "results" / "bay" / "scaler.json").read_text())
+    return dict(dev=dev, model=gwn.build(dev, ckpt, adj_pkl=BAY_ADJ, nodes=len(ids)), ids=ids,
+                scaler=(sc["mean"], sc["std"]), nbrs=incidents.neighbours(adj), det=det, cfgs=cfgs)
 
 
-R = load()
+@st.cache_data(ttl=300, show_spinner="Reading the saved feed...")
+def load_series(source):
+    if source == LIVE:
+        df = data.load_pems_feed(ROOT / "data_live" / "raw", load(source)["ids"])
+        return df, 0
+    df = data.load_speed_df()
+    return df, data.test_start(len(df))
+
+
+R = dict(load(source))
+R["df"], R["test_start"] = load_series(source)
+R["speed"], R["tod"] = R["df"].values, replay.time_of_day(R["df"].index)
 df, index = R["df"], R["df"].index
 sensors = list(df.columns)
 
@@ -101,10 +129,28 @@ def make_policies():
 
 # ---------------------------------------------------------------- controls
 st.sidebar.header("Scenario")
-scenario = st.sidebar.radio("What to replay", ["Synthetic blockage", "Real slowdown in the data", "Normal traffic"])
-days = sorted({d for d in index[R["test_start"] + 288: len(df) - 300].normalize()})
+RECENT = "Recent traffic"
+if source == LIVE:
+    scenario = st.sidebar.radio("What to replay", [RECENT, "Synthetic blockage"])
+    days = sorted({d for d in index[R["test_start"] + 12:].normalize()})
+else:
+    scenario = st.sidebar.radio("What to replay", ["Synthetic blockage", "Real slowdown in the data", "Normal traffic"])
+    days = sorted({d for d in index[R["test_start"] + 288: len(df) - 300].normalize()})
 
-if scenario == "Real slowdown in the data":
+if scenario == RECENT:
+    hours = st.sidebar.slider("Hours to replay, ending at the newest snapshot", 1, 12, 4)
+    t_end = len(df) - 1
+    first = int(R["speed"].any(1).argmax())  # first saved snapshot; rows before it are empty
+    t_show = min(max(t_end - hours * 12, first + replay.SEQ), t_end - 1)
+    # sensors sorted by their lowest speed in the window, so real slowdowns come first
+    low = np.where(R["speed"][t_show:] > 0, R["speed"][t_show:], np.inf).min(0)
+    order = [i for i in np.argsort(low) if np.isfinite(low[i])]
+    sensor = st.sidebar.selectbox("Sensor (slowest first)", order,
+                                  format_func=lambda i: f"{sensors[i]} (min {low[i]:.0f} mph)")
+    event = None
+    st.sidebar.caption(f"Newest snapshot: {index[-1]:%a %d %b %H:%M} Pacific time. "
+                       f"Data collected since {index[first]:%a %d %b %H:%M}.")
+elif scenario == "Real slowdown in the data":
     sensor = sensors.index(REAL_EVENT["sensor"])
     t_show, t_end = index.get_loc(REAL_EVENT["start"]), index.get_loc(REAL_EVENT["end"])
     event = None
@@ -113,7 +159,7 @@ if scenario == "Real slowdown in the data":
 else:
     preset = None
     if scenario == "Synthetic blockage":
-        preset = st.sidebar.selectbox("Start from", list(PRESETS) + ["Custom"])
+        preset = st.sidebar.selectbox("Start from", (list(PRESETS) if source != LIVE else []) + ["Custom"])
     if preset in PRESETS:
         p = PRESETS[preset]
         sensor, dur = p["sensor"], p["dur"]
@@ -136,6 +182,10 @@ else:
         t_show, t_end = onset - 12, onset + dur + 4 + 30
     else:
         event, t_show, t_end = None, onset, onset + 60
+    t_end = min(t_end, len(df) - 1)
+    if t_show >= t_end:
+        st.warning("No saved data after that time yet. Pick an earlier start.")
+        st.stop()
 
 st.sidebar.header("Display")
 h = st.sidebar.radio("Forecast horizon", [3, 6], format_func=lambda k: f"{k * 5} min ahead", horizontal=True)
@@ -165,16 +215,16 @@ def figure(times, hist, now_t, current, alarms):
         fig.add_trace(go.Scatter(x=x, y=[hist[name].get(t, np.nan) for t in shown], name=LABELS[name],
                                  line=dict(color=c, width=2), hovertemplate="%{y:.1f} mph"))
         if current.get(name) is not None:  # what the method expects next, issued at the current step
-            ahead = range(now_t, now_t + h + 1)
+            ahead = index[now_t] + pd.to_timedelta(5 * np.arange(h + 1), "min")  # may run past the data
             yy = [speed[now_t, sensor] or np.nan] + list(current[name][:h])
-            fig.add_trace(go.Scatter(x=index[list(ahead)], y=yy, showlegend=False, hoverinfo="skip",
+            fig.add_trace(go.Scatter(x=ahead, y=yy, showlegend=False, hoverinfo="skip",
                                      line=dict(color=c, width=1.5, dash="dot")))
     for a in alarms:
         fig.add_vline(x=index[a], line_color=color("node-global"), line_dash="dot", line_width=1)
     fig.add_vline(x=index[now_t], line_color="#6b6a64", line_width=1)
     fig.update_layout(height=460, margin=dict(l=10, r=10, t=30, b=10), plot_bgcolor="white",
                       legend=dict(orientation="h", y=-0.12), font=dict(size=13),
-                      xaxis=dict(range=[index[times[0]], index[min(times[-1] + h, len(index) - 1)]], showline=True),
+                      xaxis=dict(range=[index[times[0]], index[times[-1]] + pd.Timedelta(minutes=5 * h)], showline=True),
                       yaxis=dict(title="Speed (mph)", range=[0, 80], gridcolor="#e6e5e0"))
     return fig
 
@@ -194,7 +244,7 @@ def errors(times, hist, now_t):
 
 
 chart, stats = st.empty(), st.empty()
-settings = (scenario, sensor, h, t_show, t_end)  # a saved run is only redrawn for the same choices
+settings = (source, scenario, sensor, h, t_show, t_end)  # a saved run is only redrawn for the same choices
 
 
 def show_stats(err):
@@ -206,8 +256,8 @@ def show_stats(err):
 
 
 if run:
-    live = LiveReplay(R["model"], speed, R["tod"], R["scaler"], make_policies(), t_show - WARMUP, R["dev"])
-    with st.spinner("Warming up the detector on the day before the window..."):
+    live = LiveReplay(R["model"], speed, R["tod"], R["scaler"], make_policies(), max(t_show - WARMUP, replay.SEQ), R["dev"])
+    with st.spinner("Warming up the detector on the day before the window (or as much of it as there is)..."):
         while live.now < t_show - 1:
             live.step()
     times, hist, alarms = list(range(t_show, t_end + 1)), {n: {} for n in METHODS}, []
@@ -224,10 +274,10 @@ if run:
         show_stats(errors(times, hist, now_t))
         if pause:
             time.sleep(pause)
-    st.session_state["live_last"] = (settings, times, hist, alarms)
+    st.session_state["live_last"] = (settings, times, hist, alarms, current)
 elif st.session_state.get("live_last") and st.session_state["live_last"][0] == settings:
-    _, times, hist, alarms = st.session_state["live_last"]
-    chart.plotly_chart(figure(times, hist, times[-1], {}, alarms), width="stretch")
+    _, times, hist, alarms, current = st.session_state["live_last"]
+    chart.plotly_chart(figure(times, hist, times[-1], current, alarms), width="stretch")
     show_stats(errors(times, hist, times[-1]))
 else:
     st.info("Choose a scenario in the sidebar and press **Run**.")
@@ -236,6 +286,6 @@ st.caption(
     f"Solid lines: each method's forecast made {h * 5} minutes earlier, drawn at the time it was for. "
     "Dotted lines: what each method expects next. Dotted vertical lines: alarms of the drift detector "
     "that triggers the adapter. EWMA has no detector, it corrects all the time. Shaded: the blockage. "
-    "Each run first replays the 24 hours before the window without drawing them, so the detector "
+    "Each run first replays up to 24 hours before the window without drawing them, so the detector "
     "has a baseline."
 )
