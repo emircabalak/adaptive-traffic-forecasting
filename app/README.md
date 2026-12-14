@@ -57,11 +57,11 @@ tests/                 calculation tests and page smoke tests
 
 ## Recent Bay Area traffic on the Live replay page
 
-`scripts/collect_pems.py` saves the public Caltrans PeMS District 4 feed (one snapshot every
-5 minutes) to `data_live/raw/`. The server keeps only about 35 minutes, so history builds up while
-the collector runs. Start it with `powershell -ExecutionPolicy Bypass -File scripts\start_collector.ps1`
-(safe to run twice; after a shutdown run it again, gaps stay missing and are masked). About a day of
-data is needed before the drift detector has a full warm-up.
+`scripts/collect_pems.py` saves public Caltrans PeMS District 4 data to `data_live/`: the whole-day
+station files of the last 3 days (published the next morning) and the live five-minute feed for
+today (the server keeps only about 35 minutes, so the collector polls it). Start it with
+`powershell -ExecutionPolicy Bypass -File scripts\start_collector.ps1` (safe to run twice; after a
+shutdown run it again, any gap is filled by the next day file).
 
 The page then uses the PEMS-BAY checkpoint (`checkpoints/bay_exp1_best_*.pth`), its adjacency in
 `data_bay/sensor_graph/`, `results/bay/profile.npz` and `results/bay/scaler.json`. All METR-LA settings

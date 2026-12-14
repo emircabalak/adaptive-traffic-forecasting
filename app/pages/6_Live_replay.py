@@ -34,7 +34,7 @@ source = st.sidebar.radio("Data", ["METR-LA test period (2012)", LIVE])
 BAY_ADJ = ROOT / "data_bay" / "sensor_graph" / "adj_mx_bay.pkl"
 if source == LIVE:
     NEEDED = [BAY_ADJ, ROOT / "results" / "bay" / "profile.npz", ROOT / "results" / "bay" / "scaler.json",
-              ROOT / "results" / "detector.json", ROOT / "data_live" / "raw"]
+              ROOT / "results" / "detector.json", ROOT / "data_live"]
 else:
     NEEDED = [ROOT / "data" / "metr-la.h5", ROOT / "data" / "METR-LA" / "train.npz",
               ROOT / "results" / "detector.json", ROOT / "results" / "residual_stats.npz"]
@@ -104,7 +104,7 @@ def load(source):
 @st.cache_data(ttl=300, show_spinner="Reading the saved feed...")
 def load_series(source):
     if source == LIVE:
-        df = data.load_pems_feed(ROOT / "data_live" / "raw", load(source)["ids"])
+        df = data.load_pems_feed(ROOT / "data_live", load(source)["ids"])
         return df, 0
     df = data.load_speed_df()
     return df, data.test_start(len(df))

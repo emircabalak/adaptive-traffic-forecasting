@@ -1,13 +1,18 @@
-"""Saves the Caltrans PeMS District 4 five-minute feed to data_live/raw, one file per snapshot.
+"""Saves Caltrans PeMS District 4 data for the live replay page.
 
-The server keeps only the last ~35 minutes, so each poll downloads every listed snapshot that is
-not saved yet. After a shutdown, gaps longer than that stay missing (later read as 0.0, masked).
+- data_live/raw: the live five-minute feed, one file per snapshot. The server keeps only the last
+  ~35 minutes, so each poll downloads every listed snapshot that is not saved yet.
+- data_live/daily: whole-day station 5-minute files (clearinghouse), published the next morning.
+  The newest DAYS are fetched, so past days are there at once and gaps in the live feed get filled.
 """
-import argparse, re, time, urllib.request
+import argparse, datetime, re, time, urllib.error, urllib.request
 from pathlib import Path
 
 URL = "https://pems.dot.ca.gov/feeds/D4/Data/5min/"
-OUT = Path(__file__).resolve().parent.parent / "data_live" / "raw"
+DAILY_URL = "https://pems.dot.ca.gov/feeds/clhouse/d04/{y}/{m:02d}/text/station_5min/"
+LIVE = Path(__file__).resolve().parent.parent / "data_live"
+OUT, DAILY = LIVE / "raw", LIVE / "daily"
+DAYS = 3
 
 
 def get(url):
@@ -16,14 +21,26 @@ def get(url):
         return r.read()
 
 
+def save(url, path, log):
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_bytes(get(url))
+    tmp.replace(path)
+    log(f"saved {path.name}")
+
+
 def poll(log):
-    names = sorted(set(re.findall(r'href="(5minagg_\d{14}\.txt)"', get(URL).decode())))
-    for n in names:
+    for n in sorted(set(re.findall(r'href="(5minagg_\d{14}\.txt)"', get(URL).decode()))):
         if not (OUT / n).exists():
-            tmp = OUT / (n + ".part")
-            tmp.write_bytes(get(URL + n))
-            tmp.replace(OUT / n)
-            log(f"saved {n}")
+            save(URL + n, OUT / n, log)
+    for back in range(1, DAYS + 1):  # a day's file appears the next morning; 404 until then
+        d = datetime.date.today() - datetime.timedelta(days=back)
+        n = f"d04_text_station_5min_{d:%Y_%m_%d}.txt.gz"
+        if not (DAILY / n).exists():
+            try:
+                save(DAILY_URL.format(y=d.year, m=d.month) + n, DAILY / n, log)
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
 
 
 if __name__ == "__main__":
@@ -31,6 +48,7 @@ if __name__ == "__main__":
     ap.add_argument("--log")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
+    DAILY.mkdir(parents=True, exist_ok=True)
 
     def log(msg):
         line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg

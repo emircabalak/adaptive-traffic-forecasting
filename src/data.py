@@ -109,15 +109,22 @@ if __name__ == "__main__":
     check()
 
 
-def load_pems_feed(raw_dir, sensor_ids):
-    """Speeds from saved PeMS 5-minute feed files (scripts/collect_pems.py). Each file holds one
-    snapshot: a local-time header line, then station,flow,occupancy,speed,... per station.
-    Missing stations and snapshots are 0.0. The index starts at a midnight, so row % 288 is the
-    time-of-day slot, as the drift detector assumes."""
+def load_pems_feed(live_dir, sensor_ids):
+    """Speeds saved by scripts/collect_pems.py: whole-day clearinghouse files (daily/, columns
+    time,station,...,speed at 11) and live snapshots (raw/, a local-time header line, then
+    station,flow,occupancy,speed,...). A day file wins where both exist. Missing stations and
+    times are 0.0. The index starts at a midnight, so row % 288 is the time-of-day slot, as the
+    drift detector assumes."""
     rows = {}
-    for f in sorted(Path(raw_dir).glob("5minagg_*.txt")):
+    for f in sorted(Path(live_dir, "raw").glob("5minagg_*.txt")):
         lines = f.read_text().splitlines()
         speed = {p[0]: float(p[3]) for p in (l.split(",") for l in lines[1:]) if len(p) > 3 and p[3]}
         rows[pd.to_datetime(lines[0], format="%m/%d/%Y %H:%M:%S")] = [speed.get(s, 0.0) for s in sensor_ids]
-    df = pd.DataFrame.from_dict(rows, orient="index", columns=sensor_ids).sort_index()
+    df = pd.DataFrame.from_dict(rows, orient="index", columns=sensor_ids)
+    for f in sorted(Path(live_dir, "daily").glob("d04_text_station_5min_*.txt.gz")):
+        d = pd.read_csv(f, header=None, usecols=[0, 1, 11], names=["t", "s", "v"], dtype={"s": str})
+        d = d[d.s.isin(sensor_ids)].pivot_table(index="t", columns="s", values="v")
+        d.index = pd.to_datetime(d.index, format="%m/%d/%Y %H:%M:%S")
+        df = pd.concat([df.drop(d.index, errors="ignore"), d.reindex(columns=sensor_ids)])
+    df = df.sort_index().fillna(0.0)
     return df.reindex(pd.date_range(df.index[0].normalize(), df.index[-1], freq="5min"), fill_value=0.0)
