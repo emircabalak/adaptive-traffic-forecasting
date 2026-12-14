@@ -139,10 +139,13 @@ else:
     days = sorted({d for d in index[R["test_start"] + 288: len(df) - 300].normalize()})
 
 if scenario == RECENT:
-    hours = st.sidebar.slider("Hours to replay, ending at the newest snapshot", 1, 12, 4)
-    t_end = len(df) - 1
-    empty = np.flatnonzero(~R["speed"].any(1))
-    first = int(empty[-1]) + 1 if len(empty) else 0  # start of the newest stretch without a gap
+    hours = st.sidebar.slider("Hours to replay", 1, 12, 12)
+    # the newest data without a gap that is long enough; if today is still too short (the day
+    # file of yesterday comes out the next morning), this falls back to the last full day
+    has = np.r_[False, R["speed"].any(1), False]
+    starts, ends = np.flatnonzero(has[1:] & ~has[:-1]), np.flatnonzero(~has[1:] & has[:-1]) - 1
+    long_enough = [(a, e) for a, e in zip(starts, ends) if e - a >= hours * 12 + replay.SEQ]
+    first, t_end = map(int, (long_enough or list(zip(starts, ends)))[-1])
     t_show = min(max(t_end - hours * 12, first + replay.SEQ), t_end - 1)
     # sensors sorted by their lowest speed in the window, so real slowdowns come first
     low = np.where(R["speed"][t_show:] > 0, R["speed"][t_show:], np.inf).min(0)
@@ -150,8 +153,8 @@ if scenario == RECENT:
     sensor = st.sidebar.selectbox("Sensor (slowest first)", order,
                                   format_func=lambda i: f"{sensors[i]} (min {low[i]:.0f} mph)")
     event = None
-    st.sidebar.caption(f"Newest snapshot: {index[-1]:%a %d %b %H:%M} Pacific time. "
-                       f"Data without gaps since {index[first]:%a %d %b %H:%M}.")
+    st.sidebar.caption(f"Shown: {index[t_show]:%a %d %b %H:%M} to {index[t_end]:%H:%M} Pacific time. "
+                       f"Newest snapshot: {index[-1]:%a %d %b %H:%M}.")
 elif scenario == "Real slowdown in the data":
     sensor = sensors.index(REAL_EVENT["sensor"])
     t_show, t_end = index.get_loc(REAL_EVENT["start"]), index.get_loc(REAL_EVENT["end"])
