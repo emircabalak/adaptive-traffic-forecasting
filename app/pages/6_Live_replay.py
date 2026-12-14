@@ -4,6 +4,7 @@ test period or on recent Bay Area traffic saved from the PeMS feed by scripts/co
 Unlike the other pages this one runs the model. It needs the data files and PyTorch, so it only
 works on a machine where the experiments themselves run.
 """
+import copy
 import json
 import sys
 import time
@@ -189,7 +190,7 @@ else:
 
 st.sidebar.header("Display")
 h = st.sidebar.radio("Forecast horizon", [3, 6], format_func=lambda k: f"{k * 5} min ahead", horizontal=True)
-pause = st.sidebar.slider("Seconds per step", 0.0, 0.5, 0.08, 0.02)
+pause = st.sidebar.slider("Seconds per step", 0.0, 0.5, 0.02, 0.02)
 run = st.sidebar.button("Run", type="primary")
 
 speed = incidents.inject(R["speed"], event) if event is not None else R["speed"]
@@ -255,11 +256,20 @@ def show_stats(err):
             col.metric(LABELS[name], "–" if np.isnan(v) else f"{v:.1f} mph")
 
 
+@st.cache_resource(max_entries=8, show_spinner=False)
+def warmed(key, _speed, t_show):
+    """The replay advanced to just before the window. Cached, so a second run of the same window
+    (another sensor or horizon too) starts at once; each run steps a deep copy."""
+    live = LiveReplay(R["model"], _speed, R["tod"], R["scaler"], make_policies(), max(t_show - WARMUP, replay.SEQ), R["dev"])
+    while live.now < t_show - 1:
+        live.step()
+    return live
+
+
 if run:
-    live = LiveReplay(R["model"], speed, R["tod"], R["scaler"], make_policies(), max(t_show - WARMUP, replay.SEQ), R["dev"])
-    with st.spinner("Warming up the detector on the day before the window (or as much of it as there is)..."):
-        while live.now < t_show - 1:
-            live.step()
+    key = (source, len(df), t_show, None if event is None else event.to_json())
+    with st.spinner("Warming up the detector on the day before the window (first run of a window only)..."):
+        live = copy.deepcopy(warmed(key, speed, t_show))
     times, hist, alarms = list(range(t_show, t_end + 1)), {n: {} for n in METHODS}, []
     for now_t in times:
         _, raised = live.step()
